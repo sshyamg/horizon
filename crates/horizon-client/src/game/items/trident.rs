@@ -571,6 +571,12 @@ impl Game<'_> {
         let shooter = self.player_attacker(t.guest);
         let from = [t.previous.x, t.previous.y, t.previous.z];
         self.guest_hit_by(conn, |g| {
+            let direct_view = Box::new(horizon_client::advancements::EntityView {
+                kind: "minecraft:trident".to_owned(),
+                position: [t.position.x, t.position.y, t.position.z],
+                nbt: attack.direct_nbt.as_deref().cloned(),
+                ..Default::default()
+            });
             g.with_attack(attack, |g| {
                 g.combat.refuse_player_hit = refused;
                 g.combat.projectile_attacker = shooter;
@@ -578,7 +584,9 @@ impl Game<'_> {
                 // a trident is an `AbstractArrow`: a dispensed Piercing trident
                 // passes a raised shield (`hurt_player_from` takes the flag back).
                 g.combat.piercing_hit = t.pierce_level > 0;
+                let prev_direct_view = g.combat.projectile_direct_view.replace(direct_view);
                 let hurt = g.attack_hits_player(damage, from, "minecraft:trident");
+                g.combat.projectile_direct_view = prev_direct_view;
                 g.combat.refuse_player_hit = false;
                 g.combat.projectile_attacker = None;
                 // `ThrownTrident.onHitEntity` on a hurt player victim: the
@@ -2707,6 +2715,97 @@ mod tests {
                 12.0,
                 "a Piercing trident passes the shield"
             );
+        });
+    }
+
+    /// `ThrownTrident.onHitEntity` on a guest: `entity_hurt_player` receives
+    /// the trident as `damage.type.direct_entity`, including its saved `nbt`.
+    #[test]
+    #[ignore = "daily"]
+    fn a_thrown_trident_names_itself_as_a_guests_direct_entity() {
+        use horizon_client::advancements::{Advancement, Criterion, Rewards, Tree};
+        use horizon_core::geometry::Vec3;
+        use horizon_world::lazy_json::LazyJson;
+        use std::sync::Arc;
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let mut tree = Tree::default();
+            for (i, (id, cond)) in [
+                (
+                    "test:trident",
+                    serde_json::json!({"damage": {"type": {
+                        "direct_entity": {
+                            "minecraft:entity_type": "minecraft:trident",
+                            "minecraft:nbt": "{DealtDamage:1b}"
+                        },
+                        "is_direct": false
+                    }}}),
+                ),
+                (
+                    "test:arrow",
+                    serde_json::json!({"damage": {"type": {
+                        "direct_entity": {"minecraft:entity_type": "minecraft:arrow"}
+                    }}}),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tree.list.push(Advancement {
+                    id: id.into(),
+                    parent: None,
+                    display: None,
+                    criteria: vec![Criterion {
+                        name: "hit".into(),
+                        trigger: "minecraft:entity_hurt_player".into(),
+                        conditions: LazyJson::from(cond),
+                    }],
+                    requirements: vec![vec!["hit".into()]],
+                    rewards: Rewards::default(),
+                });
+                tree.by_id.insert(id.into(), i);
+                tree.by_trigger
+                    .entry("minecraft:entity_hurt_player".into())
+                    .or_default()
+                    .push((i, 0));
+            }
+            tree.index_nbt();
+            game.adv.tree = Arc::new(tree);
+            game.adv.loaded = true;
+            let conn = 12;
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(conn, |g| {
+                    g.loaded = true;
+                    g.load_timeout = 0;
+                })
+                .unwrap();
+            let mut t =
+                super::ThrownTrident::remote(90 + conn, Vec3::new(3.0, 64.5, 8.0), 0.0, 0.0);
+            t.previous = t.position;
+            t.dealt_damage = true;
+            let attack = horizon_client::health::Attack {
+                direct_nbt: game
+                    .predicate_nbt(|g| {
+                        let uuid = g.uuid_for(t.id);
+                        Some(g.trident_nbt(&t, uuid))
+                    })
+                    .map(Arc::new),
+                ..Default::default()
+            };
+            game.trident_hits_guest(&t, conn, 8.0, attack);
+            game.as_guest(conn, |g| {
+                let events = std::mem::take(&mut g.player.as_mut().unwrap().events);
+                g.record_combat(&events);
+                assert!(g.adv.progress.has("test:trident", "hit"));
+                assert!(!g.adv.progress.has("test:arrow", "hit"));
+            })
+            .unwrap();
         });
     }
 

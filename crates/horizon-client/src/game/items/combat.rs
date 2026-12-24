@@ -141,6 +141,11 @@ pub(super) struct CombatTracker {
     /// known (`AbstractArrow.onHitEntity` makes an ownerless arrow its own
     /// cause).
     pub(super) projectile_direct: Option<Text>,
+    /// The projectile hitting the player now, as an advancement predicate
+    /// sees it (`DamageSource.getDirectEntity`: kind, position, and `nbt`
+    /// when a criterion may test it). Taken by `hurt_player_from` and
+    /// restored when the caller returns so non-hurting hits cannot leak.
+    pub(super) projectile_direct_view: Option<Box<horizon_client::advancements::EntityView>>,
     /// The player whose primed TNT is going off now (`PrimedTnt.getOwner`):
     /// its entity id and display name, the blast's causing entity.
     pub(super) blast_owner: Option<(u32, Text)>,
@@ -994,6 +999,7 @@ impl Game<'_> {
         self.combat.criterion_views.clear();
         self.combat.noted_since = None;
         self.combat.projectile_direct = None;
+        self.combat.projectile_direct_view = None;
         self.combat.projectile_attacker = None;
         self.combat.fall_before = self.player.as_ref().map_or(0.0, |p| p.fall_distance);
         // The integrated owner's block-contact criteria and death trigger:

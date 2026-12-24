@@ -9,7 +9,7 @@ use crate::game::{
 use horizon_client::{
     advancements::{Advancement, Criterion, Rewards, Tree},
     items::ItemStack,
-    mobs::{Damage, DamageKind, Mob},
+    mobs::{Damage, DamageKind, Mob, Who},
     motion::PlayerMotion,
 };
 use horizon_core::geometry::{Aabb, Vec3};
@@ -37,6 +37,7 @@ fn tree_with(criteria: &[(&str, &str, serde_json::Value)]) -> Tree {
             .or_default()
             .push((i, 0));
     }
+    tree.index_nbt();
     tree
 }
 
@@ -464,4 +465,364 @@ fn a_hit_on_the_dragon_fires_player_hurt_entity_with_the_parts_damage() {
         assert_eq!(has("test:overkill"), overkill, "part {part}");
         assert!(!has("test:absorbed"), "part {part}");
     }
+}
+
+/// `ENTITY_HURT_PLAYER` names the projectile that hit the player as
+/// `damage.type.direct_entity` (with its position and `nbt`), across
+/// arrows, spectral arrows, snowballs, llama spit (outside `#is_projectile`),
+/// wither skulls, fireballs and `/damage … by`. Ownerless wither skulls
+/// stay `magic` with no direct entity, and early-returning projectiles do
+/// not leak into a later hit.
+#[test]
+#[ignore = "daily"]
+fn entity_hurt_player_names_the_projectile_direct_entity() {
+    use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
+
+    let drain = |game: &mut Game<'_>| {
+        let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+        game.record_combat(&events);
+    };
+    let direct_cond = |ty: &str, extra: serde_json::Value| {
+        let mut pred = serde_json::Map::new();
+        pred.insert("minecraft:entity_type".into(), serde_json::json!(ty));
+        if let serde_json::Value::Object(map) = extra {
+            pred.extend(map);
+        }
+        serde_json::json!({"damage": {"type": {"direct_entity": pred}}})
+    };
+
+    // 1. Skeleton crit arrow: type, nbt, current position (not previous), source, is_direct=false.
+    let mut game = game_with(&[
+        (
+            "test:arrow_crit",
+            "minecraft:entity_hurt_player",
+            serde_json::json!({"damage": {"type": {
+                "direct_entity": {
+                    "minecraft:entity_type": "minecraft:arrow",
+                    "minecraft:nbt": "{crit:1b}",
+                    "minecraft:distance": {"horizontal": {"max": 2.0}}
+                },
+                "source_entity": {"minecraft:entity_type": "minecraft:skeleton"},
+                "is_direct": false
+            }}}),
+        ),
+        (
+            "test:arrow_plain",
+            "minecraft:entity_hurt_player",
+            direct_cond(
+                "minecraft:arrow",
+                serde_json::json!({"minecraft:nbt": "{crit:0b}"}),
+            ),
+        ),
+        (
+            "test:spectral",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:spectral_arrow", serde_json::json!({})),
+        ),
+        (
+            "test:direct_true",
+            "minecraft:entity_hurt_player",
+            serde_json::json!({"damage": {"type": {"is_direct": true}}}),
+        ),
+    ]);
+    mob(
+        &mut game,
+        42,
+        "minecraft:skeleton",
+        Vec3::new(10.5, 64.0, 0.5),
+    );
+    let mut arrow = Projectile::new(
+        ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: true,
+            effect: None,
+        },
+        Vec3::new(1.5, 65.0, 0.5),
+        Some(Who::Mob(42)),
+    );
+    arrow.id = 101;
+    arrow.previous = Vec3::new(10.5, 65.0, 0.5);
+    arrow.velocity = Vec3::new(-1.0, 0.0, 0.0);
+    game.projectile_hit(
+        &arrow,
+        Hit::Entity {
+            who: Who::Player,
+            at: arrow.position,
+        },
+    )
+    .unwrap();
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:arrow_crit", "hit"));
+    assert!(!game.adv.progress.has("test:arrow_plain", "hit"));
+    assert!(!game.adv.progress.has("test:spectral", "hit"));
+    assert!(!game.adv.progress.has("test:direct_true", "hit"));
+
+    // 2. Spectral arrow reports minecraft:spectral_arrow, not minecraft:arrow.
+    let mut game = game_with(&[
+        (
+            "test:arrow",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:arrow", serde_json::json!({})),
+        ),
+        (
+            "test:spectral",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:spectral_arrow", serde_json::json!({})),
+        ),
+    ]);
+    mob(
+        &mut game,
+        42,
+        "minecraft:skeleton",
+        Vec3::new(5.5, 64.0, 0.5),
+    );
+    let mut spectral = Projectile::new(
+        ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: false,
+            effect: None,
+        },
+        Vec3::new(1.0, 65.0, 0.5),
+        Some(Who::Mob(42)),
+    );
+    spectral.id = 102;
+    spectral.velocity = Vec3::new(-1.0, 0.0, 0.0);
+    spectral.arrow.as_mut().unwrap().spectral = true;
+    spectral.arrow.as_mut().unwrap().pickup_item =
+        ItemStack::new("minecraft:spectral_arrow", 1);
+    game.projectile_hit(
+        &spectral,
+        Hit::Entity {
+            who: Who::Player,
+            at: spectral.position,
+        },
+    )
+    .unwrap();
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:spectral", "hit"));
+    assert!(!game.adv.progress.has("test:arrow", "hit"));
+
+    // 3. Ice ball (`minecraft:thrown`, > 0 damage) reports minecraft:ice_ball and its saved Item.
+    // (A 0-damage snowball is refused by 26.4 `Player.hurtServer` before `ENTITY_HURT_PLAYER`.)
+    let mut game = game_with(&[
+        (
+            "test:ice_ball",
+            "minecraft:entity_hurt_player",
+            serde_json::json!({"damage": {"type": {
+                "direct_entity": {
+                    "minecraft:entity_type": "minecraft:ice_ball",
+                    "minecraft:nbt": "{Item:{id:\"minecraft:ice_ball\"}}"
+                },
+                "is_direct": false
+            }}}),
+        ),
+        (
+            "test:snowball",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:snowball", serde_json::json!({})),
+        ),
+    ]);
+    let mut ice_ball = Projectile::new(ProjectileKind::IceBall, Vec3::new(1.0, 65.0, 0.5), None);
+    ice_ball.id = 103;
+    ice_ball.velocity = Vec3::new(-2.0, 0.0, 0.0);
+    game.projectile_hit(
+        &ice_ball,
+        Hit::Entity {
+            who: Who::Player,
+            at: ice_ball.position,
+        },
+    )
+    .unwrap();
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:ice_ball", "hit"));
+    assert!(!game.adv.progress.has("test:snowball", "hit"));
+
+    // 4. Owned llama spit (`minecraft:spit` is outside `#is_projectile`).
+    let mut game = game_with(&[
+        (
+            "test:spit",
+            "minecraft:entity_hurt_player",
+            serde_json::json!({"damage": {"type": {
+                "direct_entity": {"minecraft:entity_type": "minecraft:llama_spit"},
+                "is_direct": false
+            }}}),
+        ),
+        (
+            "test:direct_true",
+            "minecraft:entity_hurt_player",
+            serde_json::json!({"damage": {"type": {"is_direct": true}}}),
+        ),
+    ]);
+    mob(&mut game, 42, "minecraft:llama", Vec3::new(3.5, 64.0, 0.5));
+    let mut spit = Projectile::new(
+        ProjectileKind::LlamaSpit,
+        Vec3::new(1.0, 65.0, 0.5),
+        Some(Who::Mob(42)),
+    );
+    spit.id = 104;
+    game.projectile_hit(
+        &spit,
+        Hit::Entity {
+            who: Who::Player,
+            at: spit.position,
+        },
+    )
+    .unwrap();
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:spit", "hit"));
+    assert!(!game.adv.progress.has("test:direct_true", "hit"));
+
+    // 5. Wither skull: owned names the skull; ownerless stays magic with no direct entity.
+    for owned in [true, false] {
+        let mut game = game_with(&[
+            (
+                "test:skull",
+                "minecraft:entity_hurt_player",
+                direct_cond("minecraft:wither_skull", serde_json::json!({})),
+            ),
+            (
+                "test:direct_true",
+                "minecraft:entity_hurt_player",
+                serde_json::json!({"damage": {"type": {"is_direct": true}}}),
+            ),
+        ]);
+        let owner = owned.then(|| {
+            mob(
+                &mut game,
+                42,
+                "minecraft:wither",
+                Vec3::new(5.5, 64.0, 0.5),
+            );
+            Who::Mob(42)
+        });
+        let mut skull = Projectile::new(
+            ProjectileKind::WitherSkull { dangerous: false },
+            Vec3::new(1.0, 65.0, 0.5),
+            owner,
+        );
+        skull.id = 105;
+        game.projectile_hit(
+            &skull,
+            Hit::Entity {
+                who: Who::Player,
+                at: skull.position,
+            },
+        )
+        .unwrap();
+        drain(&mut game);
+        assert_eq!(game.adv.progress.has("test:skull", "hit"), owned);
+        assert_eq!(game.adv.progress.has("test:direct_true", "hit"), !owned);
+    }
+
+    // 6. Early-returning projectiles (ownerless llama spit, dragon fireball) do not leak.
+    let mut game = game_with(&[
+        (
+            "test:spit",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:llama_spit", serde_json::json!({})),
+        ),
+        (
+            "test:dragon_fireball",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:dragon_fireball", serde_json::json!({})),
+        ),
+        (
+            "test:zombie",
+            "minecraft:entity_hurt_player",
+            serde_json::json!({"damage": {"type": {
+                "direct_entity": {"minecraft:entity_type": "minecraft:zombie"},
+                "is_direct": true
+            }}}),
+        ),
+    ]);
+    let mut spit = Projectile::new(ProjectileKind::LlamaSpit, Vec3::new(1.0, 65.0, 0.5), None);
+    spit.id = 106;
+    game.projectile_hit(
+        &spit,
+        Hit::Entity {
+            who: Who::Player,
+            at: spit.position,
+        },
+    )
+    .unwrap();
+    let mut dfb = Projectile::new(
+        ProjectileKind::DragonFireball,
+        Vec3::new(1.0, 65.0, 0.5),
+        None,
+    );
+    dfb.id = 107;
+    game.projectile_hit(
+        &dfb,
+        Hit::Entity {
+            who: Who::Player,
+            at: dfb.position,
+        },
+    )
+    .unwrap();
+    mob(
+        &mut game,
+        42,
+        "minecraft:zombie",
+        Vec3::new(1.5, 64.0, 0.5),
+    );
+    assert!(game.hurt_player_from(
+        3.0,
+        Some([1.5, 64.0, 0.5]),
+        "minecraft:mob_attack",
+        Some(Some(42)),
+        false,
+    ));
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:zombie", "hit"));
+    assert!(!game.adv.progress.has("test:spit", "hit"));
+    assert!(!game.adv.progress.has("test:dragon_fireball", "hit"));
+
+    // 7. `/damage @s 2 minecraft:arrow by <snowball>` names the snowball and its nbt.
+    let mut game = game_with(&[
+        (
+            "test:snowball",
+            "minecraft:entity_hurt_player",
+            direct_cond(
+                "minecraft:snowball",
+                serde_json::json!({"minecraft:nbt": "{Item:{id:\"minecraft:snowball\"}}"}),
+            ),
+        ),
+        (
+            "test:arrow",
+            "minecraft:entity_hurt_player",
+            direct_cond("minecraft:arrow", serde_json::json!({})),
+        ),
+    ]);
+    game.set_allow_commands(true);
+    assert!(game.run_command("summon minecraft:snowball 0.5 65 0.5 {NoGravity:1b}"));
+    assert!(game.run_command("damage @s 2 minecraft:arrow by @e[type=minecraft:snowball,limit=1]"));
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:snowball", "hit"));
+    assert!(!game.adv.progress.has("test:arrow", "hit"));
+
+    // 8. Large fireball direct hit names minecraft:fireball.
+    let mut game = game_with(&[(
+        "test:fireball",
+        "minecraft:entity_hurt_player",
+        serde_json::json!({"damage": {"type": {
+            "direct_entity": {"minecraft:entity_type": "minecraft:fireball"},
+            "is_direct": false
+        }}}),
+    )]);
+    let mut fireball = Projectile::new(
+        ProjectileKind::LargeFireball { power: 1 },
+        Vec3::new(1.0, 65.0, 0.5),
+        None,
+    );
+    fireball.id = 108;
+    game.projectile_hit(
+        &fireball,
+        Hit::Entity {
+            who: Who::Player,
+            at: fireball.position,
+        },
+    )
+    .unwrap();
+    drain(&mut game);
+    assert!(game.adv.progress.has("test:fireball", "hit"));
 }

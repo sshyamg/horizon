@@ -472,6 +472,14 @@ impl Game<'_> {
                     Some(t @ (Target::Player | Target::Guest(_))) => Some(self.target_name(t)),
                     _ => None,
                 };
+                let direct_view = match by {
+                    Some(shot @ (Target::Projectile(_) | Target::Trident(_))) => {
+                        let kind = self.target_type(shot);
+                        let position = self.target_position(shot);
+                        (!kind.is_empty()).then(|| (kind, position.unwrap_or_default()))
+                    }
+                    _ => None,
+                };
                 let attacker = match cause.or(by) {
                     Some(Target::Mob(i)) => Some(Some(i)),
                     _ => Some(None),
@@ -494,7 +502,20 @@ impl Game<'_> {
                         if let Some(name) = named {
                             g.note_direct_entity(ty, name);
                         }
+                        let prev_direct_view = direct_view.map(|(kind, position)| {
+                            g.combat.projectile_direct_view.replace(Box::new(
+                                horizon_client::advancements::EntityView {
+                                    kind,
+                                    position,
+                                    nbt: g.combat.attack().direct_nbt.as_deref().cloned(),
+                                    ..Default::default()
+                                },
+                            ))
+                        });
                         let hurt = g.hurt_player_from(amount, from, ty, attacker, creative_source);
+                        if let Some(prev) = prev_direct_view {
+                            g.combat.projectile_direct_view = prev;
+                        }
                         if hurt && let Some(credit) = by_player {
                             g.combat.note_hurt_by_player(credit, now);
                         }

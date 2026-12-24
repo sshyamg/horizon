@@ -5093,6 +5093,7 @@ impl Game<'_> {
         let post_attack_if_alive = std::mem::take(&mut self.combat.post_attack_if_alive);
         let post_attack = std::mem::take(&mut self.combat.post_attack) || post_attack_if_alive;
         let rocket = std::mem::take(&mut self.combat.rocket_hit);
+        let direct_view = self.combat.projectile_direct_view.take();
         let pierce = std::mem::take(&mut self.combat.piercing_hit);
         let melee = self.combat.melee_mob.take();
         // `Player.hurtServer`'s abilities or `ServerPlayer.canHarmPlayer` refuse the hit, both only
@@ -5252,21 +5253,26 @@ impl Game<'_> {
                 .or(owner)
                 .and_then(|id| self.mob_index.get(&self.mobs, id))
                 .map(|m| self.mob_entity(m));
+            // `is_direct` is false for a projectile even when its damage type
+            // is outside `#is_projectile` (e.g. `minecraft:spit`).
+            let is_direct = !projectile && direct_view.is_none();
             self.combat.criterion_views.push((
                 horizon_client::advancements::DamageView {
                     kind: damage_type.to_owned(),
-                    // Arrows and the like name no direct entity here; a
-                    // rocket's burst names the rocket.
+                    // A rocket's burst names the rocket; other projectiles
+                    // supply their view via `projectile_direct_view`.
                     direct: if rocket {
                         Some(horizon_client::advancements::EntityView {
                             kind: "minecraft:firework_rocket".to_owned(),
                             position: from.unwrap_or_default(),
                             ..Default::default()
                         })
+                    } else if let Some(view) = direct_view {
+                        Some(*view)
                     } else {
                         source.clone().filter(|_| !projectile)
                     },
-                    is_direct: !projectile,
+                    is_direct,
                     source,
                     original: amount,
                     actual: outcome.dealt,
@@ -6802,10 +6808,32 @@ impl Game<'_> {
     /// A projectile's hit, landed in the attack of its owner.
     pub(super) fn projectile_hit(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
         let mut attack = self.projectile_attack(p);
-        if matches!(hit, Hit::Entity { .. }) {
-            attack.direct_nbt = self.projectile_attack_nbt(p);
-        }
+        let direct_view = if matches!(hit, Hit::Entity { .. }) {
+            let nbt = self.projectile_attack_nbt(p);
+            let view = matches!(
+                hit,
+                Hit::Entity {
+                    who: Who::Player,
+                    ..
+                }
+            )
+            .then(|| {
+                Box::new(horizon_client::advancements::EntityView {
+                    kind: p.entity_type().to_owned(),
+                    position: [p.position.x, p.position.y, p.position.z],
+                    nbt: nbt.as_deref().cloned(),
+                    ..Default::default()
+                })
+            });
+            attack.direct_nbt = nbt;
+            view
+        } else {
+            None
+        };
+        let prev_direct_view =
+            std::mem::replace(&mut self.combat.projectile_direct_view, direct_view);
         let result = self.with_attack(attack, |g| g.projectile_hit_landed(p, hit));
+        self.combat.projectile_direct_view = prev_direct_view;
         // The resisted and absorbed damage go to the shooter: a guest's arrow credits
         // that guest, not the player whose turn it is.
         if p.owner == Some(Who::Player) {

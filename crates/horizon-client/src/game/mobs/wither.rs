@@ -180,6 +180,7 @@ impl Game<'_> {
                 self.combat.post_attack_if_alive = true;
                 if skull.from.is_none() {
                     self.combat.projectile_direct = None;
+                    self.combat.projectile_direct_view = None;
                 }
                 let hit = self.hurt_player_from(
                     amount,
